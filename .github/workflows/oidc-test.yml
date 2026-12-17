@@ -1,0 +1,54 @@
+name: AWS OIDC Authentication Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: IAM role environment to test
+        required: true
+        type: choice
+        options:
+          - terraform-plan
+          - terraform-apply
+        default: terraform-plan
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  test-aws-connection:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.target }}
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ap-southeast-2
+          role-session-name: finguard-oidc-test
+          role-duration-seconds: 900
+          mask-aws-account-id: true
+
+      - name: Verify AWS identity
+        env:
+          ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+        run: |
+          ACTUAL_ARN=$(aws sts get-caller-identity --query Arn --output text)
+          EXPECTED_ROLE="${ROLE_ARN##*/}"
+
+          if [[ "$ACTUAL_ARN" != arn:aws:sts::*:assumed-role/"$EXPECTED_ROLE"/finguard-oidc-test ]]; then
+            echo "Unexpected AWS identity"
+            exit 1
+          fi
+
+          echo "AWS OIDC authentication successful"
+
+      - name: Verify Terraform state bucket access
+        env:
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          aws s3api head-bucket --bucket "$TF_STATE_BUCKET" > /dev/null
+          echo "Terraform state bucket access successful"
