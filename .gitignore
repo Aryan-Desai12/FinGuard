@@ -40,3 +40,35 @@ venv/
 
 # OS
 .DS_Store
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+plan.json
+*.tfvars
+*.tfvars.json
+backend.*.hcl
+crash.log
+crash.*.log
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Node.js
+node_modules/
+dist/
+coverage/
+
+# AWS credentials
+.aws/
