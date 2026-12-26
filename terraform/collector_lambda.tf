@@ -16,6 +16,16 @@ data "archive_file" "collector" {
     content  = file("${path.module}/../lambda/collector/forecast.py")
     filename = "forecast.py"
   }
+
+  source {
+    content  = file("${path.module}/../lambda/collector/idempotency.py")
+    filename = "idempotency.py"
+  }
+
+  source {
+    content  = file("${path.module}/../lambda/collector/persistence.py")
+    filename = "persistence.py"
+  }
 }
 
 
@@ -33,6 +43,12 @@ resource "aws_lambda_function" "collector" {
   memory_size   = 256
   timeout       = 180
   architectures = ["x86_64"]
+
+  environment {
+    variables = {
+      COST_TABLE_NAME = aws_dynamodb_table.cost_history.name
+    }
+  }
 
   depends_on = [
     aws_iam_role_policy.collector,
