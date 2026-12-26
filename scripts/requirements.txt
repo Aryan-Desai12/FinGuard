@@ -1,0 +1,3 @@
+# Local operator tools only. The finops login provider requires CRT support.
+boto3==1.45.3
+botocore[crt]==1.45.3

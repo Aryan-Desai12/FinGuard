@@ -1,0 +1,2 @@
+# Optional offline DynamoDB transaction tests only
+moto[dynamodb]==5.2.7

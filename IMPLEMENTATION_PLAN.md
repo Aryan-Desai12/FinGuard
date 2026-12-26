@@ -8,7 +8,7 @@
 | Phase | Goal | Dependencies | Current status |
 |---|---|---|---|
 | 1 | Foundation: AWS setup, repo, hardened S3 state, OIDC, tagging | — | Core verified, CI hardening follow-ups |
-| 2 | Daily cost collection, two-state idempotency, reliable storage and operation | 1 | Persistent collector verified locally, live validation pending |
+| 2 | Daily cost collection, two-state idempotency, reliable storage and operation | 1 | Baseline collector live, refresh and cleanup tested locally |
 | 3 | Authenticated API, dashboard, private frontend hosting | 2 | Planned |
 | 4 | Pre-merge Infracost/Terraform cost and compliance gate, approved deploy | 1 (and selected 3 / 2 resources) | Planned |
 | 5 | Budget notifications, actions, scoped break-glass | 4 | Planned |
@@ -49,7 +49,7 @@ Goal: Daily AWS actuals/forecast ingestion, coherent historical snapshots, resil
 - [x] **2.3.2** Forecast remaining month, calendar rollover, explicit UNAVAILABLE, UTC handler/date resolution, JSON strings, timeouts and retry, structured logs. Ten combined unit tests explicitly passed.
 - [x] **2.3.3** Archive provider, explicit ZIP source list, SHA-256 hash, Python 3.12 Lambda, local Terraform deploy after PR. Verify real AWS invoke, CloudWatch log/metrics and drift 0. Live PREVIEW_COMPLETED status proved integration; no DynamoDB writes or scheduler yet.
 
-### 2.4 Persistence and idempotency (local integration complete, live pending)
+### 2.4 Persistence and idempotency (first write and repeat live verified)
 
 #### 2.4.1 — Execution lease
 - [x] Local execution lease and six tests verified 2026-12-26 UTC.
@@ -62,16 +62,23 @@ Goal: Daily AWS actuals/forecast ingestion, coherent historical snapshots, resil
 - Six supplied tests: serialization, build cost items, reconciliation failure (no writes), successful persistence, atomic commit request, failure prevents commit; expected 22 total. Added multi-batch, fencing, duplicate-key and later-batch failure tests. Actual transaction semantics require live verification.
 - Acceptance: compile and all prior/new unit tests pass; no credentials/live database calls in tests; review DynamoDB request contracts and size limits.
 
-#### 2.4.3 — Wire collector handler, deploy and validate (live verification pending)
+#### 2.4.3 — Wire collector handler, deploy and validate (deployed e88547c)
 1. [x] Establish clean understanding of checkout, feature branch `phase2/cost-persistence`, actual tests/contents, Terraform archive packaging. Do not recreate prior steps. Ensure local venv Boto3 and record dependency version.
 2. [x] Refactor handler carefully: preserve target date resolution and existing preview tests (pure helper can remain for diagnostics; default production path becomes persistent). Extract an orchestration helper with injected CE client, DynamoDB Table resource for leases, separate low-level client for serialized transactions, today/event/table name. Obtain table name via env `COST_TABLE_NAME` (Terraform `aws_dynamodb_table.cost_history.name`, Lambda environment variable). Don't hardcode AWS account credentials/table in application. Region from Lambda AWS_REGION for DDB; CE us-east-1. Validate canonical ISO date in past and reject malformed event before acquisition.
 3. [x] Handle lease result immediately: ALREADY_COMPLETED returns early and does no CE or data writes; BUSY is explicitly retryable for scheduler (avoid successful async acknowledgement that loses the date; map to a controlled retryable exception or other documented mechanism); ACQUIRED collects actuals/forecast, verifies consistency, persists. Use raw Decimals internally, JSON-safe summary response (COMPLETED, date, run_id, records_written, currency/estimated/forecast status and counts as appropriate).
 4. [x] Handle failure: conditional release of same lease on failed run; preserve original exception and structured diagnostic; release failure should not mask original error. If commit response is lost, check consistent status/summary (same committed run => success; other completed run => duplicate; unresolved => fail safely). Timeout leaves lease to expire. No cleanup by date. Do not report PREVIEW_COMPLETED for successful persistent run. Never treat forecast UNAVAILABLE as collection failure by itself.
 5. [x] Unit tests: handler first run persists and returns JSON-safe response; already completed skips CE/writes; busy retries without CE; reconciliation fail/no commit; CE failure releases; stale owner cannot release/finalize; DB failure before and during later batches cannot publish; ambiguous final commit recovery; date validation; forecast missing is valid. Check SDK serialization with realistic request structure (mock/stub) and all previous tests. Add `idempotency.py`, `persistence.py` to Terraform archive; any imported helper modules too. Keep tests out of package; add table name env to Lambda.
-6. [ ] Local compile, 44 tests and Terraform fmt/validate passed 2026-12-26 UTC. Inspect a fresh saved plan after authorized AWS access. Expected update-in-place collector ZIP/hash/env, no table/role replacement. Ensure existing IAM policy covers PutItem, GetItem, UpdateItem and ConditionCheckItem; amend least privilege only if verified deficiency. Check .gitignore, commit explicit files and PR (only with user approval).
-7. [ ] After PR merge and user-approved apply, use one explicit past ISO date for live test so subsequent same-date invocation exercises dedup, not a new day. Check invocation metadata no FunctionError; query RUN#date STATUS, DAY#date SUMMARY, base-table cost prefix matching committed_run_id with ConsistentRead. Confirm summary counts = records and each independent dimension reconciles. Don't assume the Dec 17 sample still has the same values.
-8. [ ] Repeat exact date; ALREADY_COMPLETED, unchanged run ID/counts and no additional CE calls. Test concurrency and partial failure with mocked/stub fixtures first and a scoped test date / disposable test fixture only with permission; verify stale lease can be reclaimed and old staged records invisible. Never corrupt valid history or deliberately break production IAM. Document actual test evidence and update PROGRESS.md.
-9. [ ] Before scheduler, address estimated-date refresh and abandoned-record retention strategy. Implement an explicit safe version-checked refresh (leave previous committed summary available until atomic replacement); regular retries should still skip completed dates. If automated refresh/cleanup deferred for portfolio scope, document stale-estimate and orphan-storage limitations and a safe manual recovery path. Never set TTL on committed financial records or remove dedup marker arbitrarily.
+6. [x] Local compile, 44 tests and Terraform fmt/validate passed 2026-12-26 UTC. Inspect a fresh saved plan after authorized AWS access. Expected update-in-place collector ZIP/hash/env, no table/role replacement. Ensure existing IAM policy covers PutItem, GetItem, UpdateItem and ConditionCheckItem; amend least privilege only if verified deficiency. Check .gitignore, commit explicit files and PR (only with user approval).
+7. [x] After PR merge and user-approved apply, use one explicit past ISO date for live test so subsequent same-date invocation exercises dedup, not a new day. Check invocation metadata no FunctionError; query RUN#date STATUS, DAY#date SUMMARY, base-table cost prefix matching committed_run_id with ConsistentRead. Confirm summary counts = records and each independent dimension reconciles. Don't assume the Dec 17 sample still has the same values.
+8. [x] Repeat exact date returned ALREADY_COMPLETED with unchanged run ID and counts. CE skip verified offline.
+   - [ ] Test concurrency and partial failure with mocked/stub fixtures first and a scoped test date / disposable test fixture only with permission; verify stale lease can be reclaimed and old staged records invisible. Never corrupt valid history or deliberately break production IAM. Document actual test evidence and update PROGRESS.md.
+#### 2.4.4 — Versioned refresh
+- [x] Local explicit refresh, atomic stage registration, expected-version checks, request receipts and immutable versions. See docs/runbook.md and PROGRESS.md.
+- [ ] After deployment approval, verify a scoped live refresh and duplicate separately.
+
+#### 2.4.5 — Abandoned staging cleanup
+- [x] Local manual dry-run, seven-day configurable retention, permanent fencing and guarded batch deletion. Verified interrupted cleanup, ownership races, active and committed data protection and CLI safeguards offline.
+- [ ] Validate the deployed protocol and review a separately authorized dry run before scheduling. Actual record deletion always requires explicit approval.
 
 **2.4 acceptance:** First live invocation commits coherent records; second same date performs no CE/writes; conditional concurrency and partial failure recovery verified; no stale writer publication; unavailable forecast stored as null/status; Decimal in DDB, no premature rounding; reader contract only exposes summary's run.
 

@@ -9,7 +9,7 @@ from botocore.exceptions import ClientError, ReadTimeoutError
 from handler import CollectionBusy, clients, collect_snapshot, lambda_handler
 from test_cost_explorer import FakeCostExplorer
 from test_forecast import DataUnavailableException, FakeForecastClient
-from test_idempotency import ConditionalCheckFailedException
+from test_idempotency import ConditionalCheckFailedException, rejected
 
 
 class HandlerTests(unittest.TestCase):
@@ -34,8 +34,8 @@ class HandlerTests(unittest.TestCase):
         return collect_snapshot(self.table, self.writer, self.ce, self.day, self.today)
 
     def reject_lease(self, status):
-        self.table.put_item.side_effect = ConditionalCheckFailedException()
-        self.table.get_item.return_value = {"Item": {"status": status, "run_id": "other"}}
+        self.writer.transact_write_items.side_effect = rejected()
+        self.table.get_item.return_value = {"Item": {"status": status, "run_id": "other", "lease_until": 9999999999}}
 
     @patch.dict(os.environ, AWS_REGION="ap-southeast-2", COST_TABLE_NAME="test-cost-history")
     @patch("handler.clients")
@@ -44,11 +44,11 @@ class HandlerTests(unittest.TestCase):
         clock.now.return_value.date.return_value = self.today
         factory.return_value = self.table, self.writer, self.ce
         order = Mock()
-        order.attach_mock(self.table, "table")
+        order.attach_mock(self.writer, "writer")
         order.attach_mock(self.ce, "ce")
         result = lambda_handler({"date": self.day.isoformat()}, None)
         factory.assert_called_once_with("ap-southeast-2", self.table.name)
-        self.assertEqual(order.method_calls[0][0], "table.put_item")
+        self.assertEqual(order.method_calls[0][0], "writer.transact_write_items")
         self.assertEqual(self.ce.get_cost_and_usage.call_count, 4)
         self.assertEqual(self.ce.get_cost_forecast.call_args.kwargs["TimePeriod"]["Start"],
                          self.today.isoformat())
@@ -62,7 +62,7 @@ class HandlerTests(unittest.TestCase):
         log = json.loads(self.logs.call_args.args[0])
         self.assertNotIn("account_total", log)
         self.assertEqual(log["status"], "COMPLETED")
-        self.assertEqual(self.writer.transact_write_items.call_count, 2)
+        self.assertEqual(self.writer.transact_write_items.call_count, 3)
         put = self.writer.transact_write_items.call_args.kwargs["TransactItems"][0]["Put"]
         self.assertEqual(put["TableName"], self.table.name)
         self.assertEqual(put["Item"]["forecast"]["M"]["remaining_month_cost"], {"N": "10.25"})
@@ -84,7 +84,8 @@ class HandlerTests(unittest.TestCase):
         })
         self.assertTrue(self.table.get_item.call_args.kwargs["ConsistentRead"])
         self.assertFalse(self.ce.method_calls)
-        self.assertFalse(self.writer.method_calls)
+        self.writer.transact_write_items.assert_called_once()
+        self.assertIn("Put", self.writer.transact_write_items.call_args.kwargs["TransactItems"][0])
         self.table.update_item.assert_not_called()
 
     def test_busy_raises_for_retry(self):
@@ -92,7 +93,8 @@ class HandlerTests(unittest.TestCase):
         with self.assertRaises(CollectionBusy):
             self.collect()
         self.assertFalse(self.ce.method_calls)
-        self.assertFalse(self.writer.method_calls)
+        self.writer.transact_write_items.assert_called_once()
+        self.assertIn("Put", self.writer.transact_write_items.call_args.kwargs["TransactItems"][0])
         self.table.update_item.assert_not_called()
 
     def test_unavailable_forecast_commits(self):
@@ -110,14 +112,16 @@ class HandlerTests(unittest.TestCase):
         release = self.table.update_item.call_args.kwargs
         self.assertEqual(release["ExpressionAttributeValues"][":run_id"], "mine")
         self.assertIn("run_id = :run_id", release["ConditionExpression"])
-        self.assertFalse(self.writer.method_calls)
+        self.writer.transact_write_items.assert_called_once()
+        self.assertIn("Put", self.writer.transact_write_items.call_args.kwargs["TransactItems"][0])
 
     def test_release_failure_preserves_forecast_error(self):
         self.ce.get_cost_forecast.side_effect = RuntimeError("forecast denied")
         self.table.update_item.side_effect = RuntimeError("release failed")
         with self.assertRaisesRegex(RuntimeError, "forecast denied"):
             self.collect()
-        self.assertFalse(self.writer.method_calls)
+        self.writer.transact_write_items.assert_called_once()
+        self.assertIn("Put", self.writer.transact_write_items.call_args.kwargs["TransactItems"][0])
         self.assertIn("lease_release_failed", self.logs.call_args.args[0])
 
     def test_bad_totals_do_not_stage(self):
@@ -130,12 +134,13 @@ class HandlerTests(unittest.TestCase):
         self.ce.get_cost_and_usage.side_effect = inconsistent
         with self.assertRaisesRegex(ValueError, "Reconciliation"):
             self.collect()
-        self.assertFalse(self.writer.method_calls)
+        self.writer.transact_write_items.assert_called_once()
+        self.assertIn("Put", self.writer.transact_write_items.call_args.kwargs["TransactItems"][0])
         self.table.update_item.assert_called_once()
 
     def lost_response(self, owner, pointer):
         self.writer.transact_write_items.side_effect = [
-            {}, ReadTimeoutError(endpoint_url="https://example.invalid")
+            {}, {}, ReadTimeoutError(endpoint_url="https://example.invalid")
         ]
         self.table.get_item.side_effect = [
             {"Item": {"status": "COMPLETED", "run_id": owner}},
@@ -177,7 +182,7 @@ class HandlerTests(unittest.TestCase):
     def test_stale_writer_cannot_claim_success(self):
         failure = ClientError({"Error": {"Code": "TransactionCanceledException"}},
                               "TransactWriteItems")
-        self.writer.transact_write_items.side_effect = [{}, failure]
+        self.writer.transact_write_items.side_effect = [{}, {}, failure]
         self.table.get_item.return_value = {"Item": {"status": "IN_PROGRESS", "run_id": "new"}}
         self.table.update_item.side_effect = ConditionalCheckFailedException()
         with self.assertRaises(ClientError):
@@ -185,9 +190,9 @@ class HandlerTests(unittest.TestCase):
         self.table.update_item.assert_called_once()
 
     def test_access_denied_propagates(self):
-        self.writer.transact_write_items.side_effect = ClientError(
+        self.writer.transact_write_items.side_effect = [{}, ClientError(
             {"Error": {"Code": "AccessDeniedException"}}, "TransactWriteItems"
-        )
+        )]
         with self.assertRaises(ClientError):
             self.collect()
         self.table.get_item.assert_not_called()

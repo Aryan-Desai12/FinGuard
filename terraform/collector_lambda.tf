@@ -26,6 +26,11 @@ data "archive_file" "collector" {
     content  = file("${path.module}/../lambda/collector/persistence.py")
     filename = "persistence.py"
   }
+
+  source {
+    content  = file("${path.module}/../lambda/collector/refresh.py")
+    filename = "refresh.py"
+  }
 }
 
 
