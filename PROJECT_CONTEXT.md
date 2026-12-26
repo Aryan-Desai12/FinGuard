@@ -48,7 +48,7 @@ flowchart TD
     AWS -. billing .-> CE
 ```
 
-**Status:** Only Phase 1 foundation and Phase 2 table/role/read-only Lambda have direct live verification; execution lease, snapshot publication and handler integration passed local tests on 2026-12-26, and the scheduler, reader/API/dashboard, actual PR gate, budget actions and audit are planned. A personal safety budget exists separately, and manual OIDC authentication tests passed.
+**Status** — Foundation, the persistent collector at e88547c and one same-date duplicate are live verified. Versioned refresh and manual cleanup are locally tested only. Scheduling, reader/API/dashboard, PR cost gate, budget actions and audit remain planned.
 
 ### Inner (pre-deployment) loop — planned
 
@@ -82,7 +82,7 @@ Daily EventBridge trigger at **06:00 UTC** (11:30 IST) -> Python collector Lambd
 | AWS CLI | profile `finops`, temporary `aws login` credentials, workload region `ap-southeast-2`; CE client explicitly `us-east-1` | verified |
 | Terraform state | S3, native S3 .tflock locking, encrypted/versioned/restricted bucket | verified |
 | Compute | AWS Lambda Python 3.12, Boto3/Botocore; initial collector x86_64, 256 MB, 180 s | verified live |
-| Data | DynamoDB PAY_PER_REQUEST single table, sparse GSIs by-team/by-owner, TTL attribute configured | verified table deployed; data persistence not verified |
+| Data | DynamoDB PAY_PER_REQUEST single table, sparse GSIs by-team/by-owner, TTL attribute configured | initial write and duplicate verified |
 | CI | GitHub Actions OIDC issuer; separate plan and apply roles; tested auth workflow | verified auth only |
 | Cost estimate | Infracost installed, authenticated org owner | reported/verified login output |
 | Dashboard | React + Vite + Recharts, private S3 + CloudFront OAC | planned |
@@ -103,9 +103,9 @@ Go 1.27.2 was discussed for Lambda, but the user explicitly chose to continue in
 
 ## Collector contracts and workflow
 
-### Current local implementation (2026-12-26 UTC)
+### Deployed baseline e88547c (2026-12-26 UTC)
 
-The local Lambda entry point validates an object with an optional canonical past date, defaults to yesterday UTC and calls collect_snapshot. It uses cached regional DynamoDB Table and standalone writer clients plus a us-east-1 CE client. Terraform packages five modules and passes COST_TABLE_NAME from the existing table. Lambda still supplies Boto3, which may differ from local Boto3/Botocore 1.45.3.
+The deployed Lambda entry point validates an object with an optional canonical past date, defaults to yesterday UTC and calls collect_snapshot. It uses cached regional DynamoDB Table and standalone writer clients plus a us-east-1 CE client. Terraform packages five modules and passes COST_TABLE_NAME from the existing table. Lambda still supplies Boto3, which may differ from local Boto3/Botocore 1.45.3.
 
 An acquired lease leads to COMPLETED with date, run ID, row counts, currency, estimated flag and forecast status. ALREADY_COMPLETED skips CE and snapshot writes. BUSY raises CollectionBusy for retry. Ambiguous write recovery requires strongly consistent matching completed run and summary IDs. A different confirmed winner returns ALREADY_COMPLETED. Unresolved failures propagate after conditional release. The preview helper remains available for diagnostics. See PROGRESS.md for evidence and deployment status.
 
@@ -118,7 +118,7 @@ An acquired lease leads to COMPLETED with date, run ID, row counts, currency, es
   - `fetch_daily_costs(client, target_date, dimension=None)` uses one-day exclusive-end range, DAILY, UnblendedCost, account total ungrouped or group SERVICE + TAG dimension. Ensures date present; propagates Estimated. Split raw tag key at first dollar delimiter, retain non-empty tag value. Fallback team=UNTAGGED, owner=UNASSIGNED, environment=UNCLASSIFIED. Aggregate duplicate groups by service/value.
   - `collect_daily_costs(client, target_date: date)` returns `date`, `currency`, `account_total: Decimal`, `estimated: bool`, `views` mapping each dimension to records `{service, <dimension>, amount: Decimal}`, `reconciliation_delta` map (view sum minus total). Separate views describe same dollars; do not sum all three. Keep zero/negative values where valid.
 - `lambda/collector/forecast.py`: `collect_forecast(client, today: date)` uses calendar.monthrange + one day to calculate first of next month (works for December/leap year); GetCostForecast Metric=UNBLENDED_COST, MONTHLY, interval level 80, TimePeriod Start=today UTC, End=next-month first day exclusive. Returns forecast_start, forecast_end_exclusive, currency USD, remaining_month_cost Decimal or None, status AVAILABLE/UNAVAILABLE, optional reason. Catch only CE DataUnavailableException. This is **remaining current month**, not full-month total or a group-by forecast. A historical backfill still gets today's forecast; store its as-of metadata. Do not imply account forecast per-team; if later allocating proportionally, label estimates and disclose method.
-- `lambda/collector/handler.py`: `resolve_target_date(event,today)` defaults yesterday UTC, accepts past ISO date; `build_preview(client,target_date,today)` retrieves actuals and forecast, returns PREVIEW_COMPLETED with date, currency, account_total string, estimated, record_counts, reconciliation {passed,deltas}, forecast (Decimal strings). CE Boto3 client standard retry total_max_attempts=3/connect 3s/read 10s (not original adaptive/60s suggestion). Prints structured log with counts/status, no detailed cost values. Last deployed version read-only.
+- `lambda/collector/handler.py`: `resolve_target_date(event,today)` defaults yesterday UTC, accepts past ISO date; `build_preview(client,target_date,today)` retrieves actuals and forecast, returns PREVIEW_COMPLETED with date, currency, account_total string, estimated, record_counts, reconciliation {passed,deltas}, forecast (Decimal strings). CE Boto3 client standard retry total_max_attempts=3/connect 3s/read 10s (not original adaptive/60s suggestion). Prints structured log with counts/status, no detailed cost values. The preview helper remains diagnostic. The deployed entry point persists snapshots.
 
 ### Cost and data semantics
 Four actuals queries (account total + team, owner, environment) plus one forecast query per typical invocation, 5 calls before pagination/retries. Historical pricing verified $0.01 per CE API request/page in primary billing view; approximately $0.05/run, $1.50/30 days before extra calls and other services. Validate current AWS pricing/credit behavior before activating ongoing schedules. No secret or actual spend in public logs.
@@ -126,7 +126,7 @@ Four actuals queries (account total + team, owner, environment) plus one forecas
 - Return counts of grouped records, not unique users, teams or environments. On Dec 17 2026, CE returned five SERVICE+team rows with `team$`, all cost 0: CloudShell, Cost Explorer, Glue, SNS, S3. These records lack tag attribution; not evidence all resources untagged. Preserve fallbacks and don't discard rows. Management account controls activation of cost allocation tags; resource tags vs account tags differ, case matters (`managed-by` vs `ManagedBy`).
 - Reconcile each dimension independently within Decimal("0.01"), and publish monitoring later using absolute discrepancies to catch both positive and negative drift.
 
-## DynamoDB snapshot protocol (architecture agreed; persistence not yet deployed)
+## DynamoDB snapshot protocol (architecture agreed; baseline deployed, extensions local)
 
 DynamoDB is used as a database **and** an execution coordinator. One physical table, multiple logical item types:
 
@@ -138,14 +138,18 @@ DynamoDB is used as a database **and** an execution coordinator. One physical ta
 
 Earlier sketches used raw values in sort keys. Latest specified persistence uses SHA-256 of canonical compact JSON `[dimension, value, service]` (ensure_ascii=False, separators comma/colon, UTF-8) to avoid delimiter collisions/bounds. Preserve actual tag/service attributes. Readers query date/committed-run prefix, not raw hash values. GSI reads may include staged/obsolete versions and are eventually consistent; always resolve and validate against the committed summary/run ID. For coherent daily results, strongly consistent base table queries are preferred. Never expose partial/abandoned data.
 
-1. **Acquire** `idempotency.acquire_run(table, collection_date: ISO str, now=None)`: UUID, put item under `run_key(date)`, conditional attribute_not_exists(PK) OR (status=IN_PROGRESS AND lease_until <= now). Lease 240s vs Lambda 180s timeout. On rejected condition do strongly consistent get: ALREADY_COMPLETED or BUSY. Store no TTL on durable status item. Local table resource accepts native values. A duplicate completed run must not call CE.
-2. **Collect and validate** actuals/forecast. If a required daily dimension does not reconcile within one cent, fail before writes. Permit unavailable forecast with null value.
-3. **Stage** `persistence.build_cost_items` builds deterministic items, rejects date/currency mismatch, duplicate keys and bad reconciliation. TypeSerializer preserves Decimal. `write_cost_batches` uses low-level DynamoDB client, up to 25 cost puts + lease ConditionCheck per transaction. Check status, exact run_id and nonexpired lease for every write. Batches bounded by count; validate actual 4 MB transaction size if records grow. Pass a standalone `boto3.client("dynamodb")` for typed AttributeValue payloads; don't double-serialize with resource client.
-4. **Publish** `commit_snapshot` uses one transaction to Put SUMMARY with committed_run_id and conditional Update RUN to COMPLETED, remove lease_until, set completed_at. Both succeed or neither. `persist_snapshot` orchestrates these steps, returns COMPLETED/run_id/records_written.
-5. **Recover** `release_failed_run(table,date,run_id)` sets lease_until=0 conditionally on status+owner; stale owner cannot release a new lease. If timed out, lease expires. Next attempt gets new ID. If final transaction response is ambiguous, strongly read status/summary and accept same committed run if confirmed, else conditionally relinquish lease/retry. Never report successful commit without evidence. Do not delete partials by date; abandoned run data is invisible until publication. Design safe cleanup of only uncommitted/obsolete staging rows later.
-6. **Refresh / no accidental data loss** historical estimates can be revised. Default completed-date retry skips, so add an explicit safe refresh path later (acquire with expected previous version, retain old committed snapshot until atomic replacement; do not automatically overwrite). TTL is enabled at table level but use only for safe transient markers if needed, never permanent summary/costs or durable completion marker on which dedup depends. No automatic cleanup implemented yet.
+### Local extensions from 2.4.4
 
-The current plan is **idempotent snapshot publication**, not exactly-once event delivery. If an execution times out after collecting CE data, a retry may incur repeated API charges; no duplicate committed totals. Lambda asynchronous delivery can duplicate, be delayed or fail. A stable event collection date and failure retries will be integrated before scheduling.
+- The date-only path keeps RUN#date / STATUS. An explicit refresh requires a date, expected_run_id and refresh_request_id (canonical UUIDs). The REFRESH lease is separate so STATUS and SUMMARY remain readable throughout. Both acquisitions register DAY#date / STAGING#run_id in the same transaction before CE. Leases last 240 seconds, longer than the 180-second Lambda timeout.
+- Refresh acquisition checks the completed status and summary version and binds RUN#date / REQUEST#request_id to that expected ID. Requests are unique per date. Only failed or expired attempts can be retried against the same version. A completed receipt and matching immutable VERSION let delayed duplicates recover the original result without CE.
+- Each batch checks the owner, lease expiry and STAGING state. Each of three independent Decimal totals must reconcile within one cent. Publication conditionally swaps SUMMARY, completes the lease, marks staging COMMITTED and writes an immutable DAY#date / VERSION#run_id copy. Refresh also replaces STATUS, completes the receipt and verifies the prior version or archives a legacy summary, all atomically. The original cost rows remain available.
+- Conditional release expires only the owned lease. Ordinary ambiguous writes check STATUS and SUMMARY. Refresh recovery requires a completed receipt and matching version. No TTL applies to durable history or request receipts. See docs/runbook.md.
+
+### Manual staging cleanup (2.4.5, locally verified)
+
+The CLI under scripts/ queries one date using consistent base-table reads. No Lambda or schedule invokes it. A candidate must have a registered STAGING or FENCED marker, an expired original lease outside the retention period (default seven days), valid cost identities, no committed VERSION and no matching current summary or live owner. Unknown legacy records are left alone.
+
+Dry-run is the default. Execution requires one run and a digest bound to the candidate keys, lifecycle, expiry, table, current version and retention. A conditional transaction changes STAGING to FENCED before any deletion. Every cost batch and publication requires STAGING, so a delayed writer cannot resume. Cleanup rechecks both lease slots, the observed SUMMARY, absence of VERSION and the marker in every transaction. Up to 25 conditional cost deletes run per batch. After an empty-prefix check the permanent marker becomes CLEANED. Partial runs remain FENCED and can be reviewed again. All committed history, request receipts and markers remain durable.
 
 ## Expected API/dashboard contracts (planned)
 
@@ -175,11 +179,13 @@ FinGuard/
     collector/
       cost_explorer.py, forecast.py, handler.py
       test_cost_explorer.py, test_forecast.py, test_handler.py
+      refresh.py, test_refresh.py
       idempotency.py, test_idempotency.py   # verified locally
       persistence.py, test_persistence.py   # verified locally
     reader/ and slack_notifier/            # planned
   frontend/                                # planned React app
-  docs/runbook.md                          # planned
+  scripts/cleanup_snapshots.py, scripts/snapshot_cleanup.py
+  docs/runbook.md                          # collector maintenance
   infrastructure/, inner-loop/, outer-loop/, dashboard/, policies/, tests/
     # initial scaffold seen in GitHub; inspect actual contents before reuse
 ```
