@@ -1,12 +1,21 @@
 import unittest
 
 from unittest.mock import Mock
+from botocore.exceptions import ClientError
+
 
 from idempotency import (
     acquire_run,
     release_failed_run,
     LEASE_DURATION_SECONDS,
 )
+
+
+def rejected():
+    return ClientError({"Error": {"Code": "TransactionCanceledException"},
+                        "CancellationReasons": [{"Code": "ConditionalCheckFailed"}]},
+                       "TransactWriteItems")
+
 
 
 class ConditionalCheckFailedException(Exception):
@@ -17,6 +26,7 @@ class IdempotencyTests(unittest.TestCase):
 
     def setUp(self):
         self.table = Mock()
+        self.writer = Mock()
 
         self.table.meta.client.exceptions\
             .ConditionalCheckFailedException = (
@@ -28,7 +38,7 @@ class IdempotencyTests(unittest.TestCase):
 
     def test_first_execution(self):
         result = acquire_run(
-            self.table,
+            self.table, self.writer,
             self.collection_date,
             now=self.now,
         )
@@ -42,12 +52,14 @@ class IdempotencyTests(unittest.TestCase):
             self.now + LEASE_DURATION_SECONDS,
         )
 
-        self.table.put_item.assert_called_once()
+        self.writer.transact_write_items.assert_called_once()
+        tx = self.writer.transact_write_items.call_args.kwargs["TransactItems"]
+        self.assertEqual(tx[1]["Put"]["Item"]["SK"], {"S": "STAGING#" + result["run_id"]})
+        self.assertEqual(tx[0]["Put"]["Item"]["run_id"], tx[1]["Put"]["Item"]["run_id"])
+        self.assertIn("ConditionCheck", tx[2])
 
     def test_duplicate_completed_execution(self):
-        self.table.put_item.side_effect = (
-            ConditionalCheckFailedException()
-        )
+        self.writer.transact_write_items.side_effect = rejected()
 
         self.table.get_item.return_value = {
             "Item": {
@@ -57,7 +69,7 @@ class IdempotencyTests(unittest.TestCase):
         }
 
         result = acquire_run(
-            self.table,
+            self.table, self.writer,
             self.collection_date,
             now=self.now,
         )
@@ -72,19 +84,17 @@ class IdempotencyTests(unittest.TestCase):
         self.table.get_item.assert_called_once()
 
     def test_concurrent_execution(self):
-        self.table.put_item.side_effect = (
-            ConditionalCheckFailedException()
-        )
+        self.writer.transact_write_items.side_effect = rejected()
 
         self.table.get_item.return_value = {
             "Item": {
                 "status": "IN_PROGRESS",
-                "run_id": "active-run",
+                "run_id": "active-run", "lease_until": self.now + 1,
             }
         }
 
         result = acquire_run(
-            self.table,
+            self.table, self.writer,
             self.collection_date,
             now=self.now,
         )
@@ -93,12 +103,12 @@ class IdempotencyTests(unittest.TestCase):
 
     def test_expired_lease_condition(self):
         acquire_run(
-            self.table,
+            self.table, self.writer,
             self.collection_date,
             now=self.now,
         )
 
-        arguments = self.table.put_item.call_args.kwargs
+        arguments = self.writer.transact_write_items.call_args.kwargs["TransactItems"][0]["Put"]
 
         self.assertIn(
             "lease_until <= :now",
@@ -107,7 +117,7 @@ class IdempotencyTests(unittest.TestCase):
 
         self.assertEqual(
             arguments["ExpressionAttributeValues"][":now"],
-            self.now,
+            {"N": str(self.now)},
         )
 
     def test_release_failed_execution(self):

@@ -11,6 +11,7 @@ from botocore.exceptions import ClientError, ConnectionError as SDKConnectionErr
 from cost_explorer import collect_daily_costs
 from forecast import collect_forecast
 from idempotency import acquire_run, release_failed_run, run_key
+from refresh import Refresh
 from persistence import TOLERANCE, persist_snapshot
 
 
@@ -103,9 +104,9 @@ def committed_owner(table, day):
     return None
 
 
-def publish(table, writer, day, run_id, costs, forecast):
+def publish(table, writer, day, run_id, costs, forecast, refresh=None):
     try:
-        return persist_snapshot(writer, table.name, day, run_id, costs, forecast)
+        return persist_snapshot(writer, table.name, day, run_id, costs, forecast, refresh)
     except (HTTPClientError, SDKConnectionError, ClientError) as error:
         # A lost acknowledgement or a retry after commit can look like failure.
         if isinstance(error, ClientError):
@@ -114,7 +115,11 @@ def publish(table, writer, day, run_id, costs, forecast):
             if status < 500 and code not in ("TransactionCanceledException", "RequestTimeout"):
                 raise
         try:
-            owner = committed_owner(table, day)
+            if refresh:
+                receipt = refresh.completed(table)
+                owner = receipt["run_id"] if receipt else None
+            else:
+                owner = committed_owner(table, day)
         except Exception as check_error:
             log_event("commit_check_failed", day, error=type(check_error).__name__)
             owner = None
@@ -130,9 +135,15 @@ def publish(table, writer, day, run_id, costs, forecast):
         }
 
 
-def collect_snapshot(table, writer, ce, target_date, today):
+def collect_snapshot(table, writer, ce, target_date, today, refresh=None):
     day = target_date.isoformat()
-    lease = acquire_run(table, day)
+    if refresh:
+        if refresh.day != day:
+            raise ValueError("Refresh date mismatch")
+        duplicate = refresh.check(table)
+        if duplicate:
+            return {**duplicate, "date": day}
+    lease = acquire_run(table, writer, day, refresh=refresh)
     run_id = lease["run_id"]
     if lease["status"] == "ALREADY_COMPLETED":
         return {**lease, "date": day}
@@ -143,10 +154,10 @@ def collect_snapshot(table, writer, ce, target_date, today):
         costs = collect_daily_costs(ce, target_date)
         forecast = collect_forecast(ce, today)
         counts = {name: len(rows) for name, rows in costs["views"].items()}
-        result = publish(table, writer, day, run_id, costs, forecast)
+        result = publish(table, writer, day, run_id, costs, forecast, refresh)
     except Exception:
         try:
-            release_failed_run(table, day, run_id)
+            release_failed_run(table, day, run_id, refresh)
         except Exception as release_error:
             log_event("lease_release_failed", day, error=type(release_error).__name__)
         raise
@@ -164,9 +175,10 @@ def collect_snapshot(table, writer, ce, target_date, today):
 def lambda_handler(event, context):
     today = datetime.now(timezone.utc).date()
     target_date = resolve_target_date(event, today)
+    refresh = Refresh.parse(event)
     try:
         table, writer, ce = clients(os.environ["AWS_REGION"], os.environ["COST_TABLE_NAME"])
-        result = collect_snapshot(table, writer, ce, target_date, today)
+        result = collect_snapshot(table, writer, ce, target_date, today, refresh)
     except Exception as error:
         log_event("cost_collection_failed", target_date.isoformat(), error=type(error).__name__)
         raise

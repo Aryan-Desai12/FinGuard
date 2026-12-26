@@ -129,7 +129,9 @@ class PersistenceTests(unittest.TestCase):
 
         actions = final_call.kwargs["TransactItems"]
 
-        self.assertEqual(len(actions), 2)
+        self.assertEqual(len(actions), 4)
+        self.assertEqual(actions[2]["Put"]["Item"]["SK"], {"S": "VERSION#" + self.run_id})
+        self.assertIn("stage_state", actions[3]["Update"]["ConditionExpression"])
 
         self.assertIn("Put", actions[0])
         self.assertIn("Update", actions[1])
@@ -214,9 +216,10 @@ class PersistenceTests(unittest.TestCase):
             validate_parameters(call.kwargs, shape)
             actions = call.kwargs["TransactItems"]
             if count:
-                self.assertEqual(len(actions), count + 1)
+                self.assertEqual(len(actions), count + 2)
                 condition = actions[0]["ConditionCheck"]
-                for action in actions[1:]:
+                self.assertIn("stage_state", actions[1]["ConditionCheck"]["ConditionExpression"])
+                for action in actions[2:]:
                     self.assertEqual(action["Put"]["Item"]["run_id"], {"S": self.run_id})
             else:
                 condition = actions[1]["Update"]
